@@ -14,7 +14,6 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import requests
-from groq import Groq
 
 logging.basicConfig(
     level=logging.INFO,
@@ -84,19 +83,27 @@ def might_be_relevant(text: str) -> bool:
     return any(kw in t for kw in BROAD_KEYWORDS)
 
 
-def classify_with_groq(text: str, groq_client: Groq) -> str:
+def classify_with_groq(text: str, api_key: str) -> str:
     try:
-        response = groq_client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[
-                {"role": "system", "content": GROQ_SYSTEM_PROMPT},
-                {"role": "user", "content": text[:2000]},
-            ],
-            max_tokens=10,
-            temperature=0,
+        resp = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": "llama-3.3-70b-versatile",
+                "messages": [
+                    {"role": "system", "content": GROQ_SYSTEM_PROMPT},
+                    {"role": "user", "content": text[:2000]},
+                ],
+                "max_tokens": 10,
+                "temperature": 0,
+            },
+            timeout=20,
         )
-        result = response.choices[0].message.content.strip().upper()
-        # Normalise — model might add punctuation
+        resp.raise_for_status()
+        result = resp.json()["choices"][0]["message"]["content"].strip().upper()
         for label in ("IRAN_WAR", "OIL", "BOTH", "NEITHER"):
             if label in result:
                 return label
@@ -172,7 +179,6 @@ def main() -> None:
         log.error("GROQ_API_KEY env var is not set. Exiting.")
         sys.exit(1)
 
-    groq_client = Groq(api_key=groq_api_key)
     last_seen_id = load_last_seen_id()
     first_run = last_seen_id == "0"
     log.info("Starting monitor. last_seen_id=%s first_run=%s dry_run=%s",
@@ -216,7 +222,7 @@ def main() -> None:
             continue
 
         log.info("Post %s passed pre-filter; sending to Groq...", post_id)
-        label = classify_with_groq(post_text, groq_client)
+        label = classify_with_groq(post_text, groq_api_key)
         log.info("Post %s classified as: %s", post_id, label)
 
         if label in ("IRAN_WAR", "OIL", "BOTH"):
