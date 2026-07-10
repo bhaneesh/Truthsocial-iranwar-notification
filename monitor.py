@@ -12,8 +12,10 @@ import re
 import logging
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from time import sleep
 
 import requests
+from truthbrush.api import Api
 
 logging.basicConfig(
     level=logging.INFO,
@@ -22,7 +24,6 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-TRUTH_SOCIAL_BASE = "https://truthsocial.com"
 TRUMP_HANDLE = "realDonaldTrump"
 STATE_FILE = Path("state/last_seen_id.txt")
 
@@ -46,26 +47,22 @@ Reply with ONLY one word: IRAN_WAR, OIL, BOTH, or NEITHER."""
 DRY_RUN = os.getenv("DRY_RUN", "").lower() in ("1", "true", "yes")
 
 
-def get_trump_account_id() -> str:
-    url = f"{TRUTH_SOCIAL_BASE}/api/v1/accounts/lookup"
-    resp = requests.get(url, params={"acct": TRUMP_HANDLE}, timeout=15,
-                        headers={"User-Agent": "TruthMonitor/1.0"})
-    resp.raise_for_status()
-    data = resp.json()
-    account_id = data["id"]
-    log.info("Resolved @%s → account id %s", TRUMP_HANDLE, account_id)
-    return account_id
+def with_retry(fn, retries: int = 3, backoff: int = 2):
+    for i in range(retries):
+        try:
+            return fn()
+        except requests.HTTPError as e:
+            if e.response.status_code == 429 or i == retries - 1:
+                raise
+            sleep(backoff ** i)
 
 
-def fetch_statuses(account_id: str, since_id: str) -> list[dict]:
-    url = f"{TRUTH_SOCIAL_BASE}/api/v1/accounts/{account_id}/statuses"
-    params = {"limit": 40, "exclude_replies": "false", "exclude_reblogs": "false"}
-    if since_id != "0":
-        params["since_id"] = since_id
-    resp = requests.get(url, params=params, timeout=15,
-                        headers={"User-Agent": "TruthMonitor/1.0"})
-    resp.raise_for_status()
-    return resp.json()
+def fetch_statuses(since_id: str) -> list[dict]:
+    client = Api()
+    since = since_id if since_id != "0" else None
+    statuses = list(client.pull_statuses(TRUMP_HANDLE, since_id=since, created_after=None))
+    log.info("Fetched %d statuses via Truthbrush", len(statuses))
+    return statuses
 
 
 def strip_html(text: str) -> str:
@@ -85,24 +82,27 @@ def might_be_relevant(text: str) -> bool:
 
 def classify_with_groq(text: str, api_key: str) -> str:
     try:
-        resp = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": "llama-3.3-70b-versatile",
-                "messages": [
-                    {"role": "system", "content": GROQ_SYSTEM_PROMPT},
-                    {"role": "user", "content": text[:2000]},
-                ],
-                "max_tokens": 10,
-                "temperature": 0,
-            },
-            timeout=20,
-        )
-        resp.raise_for_status()
+        def _call():
+            resp = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": "llama-3.3-70b-versatile",
+                    "messages": [
+                        {"role": "system", "content": GROQ_SYSTEM_PROMPT},
+                        {"role": "user", "content": text[:2000]},
+                    ],
+                    "max_tokens": 10,
+                    "temperature": 0,
+                },
+                timeout=20,
+            )
+            resp.raise_for_status()
+            return resp
+        resp = with_retry(_call)
         result = resp.json()["choices"][0]["message"]["content"].strip().upper()
         for label in ("IRAN_WAR", "OIL", "BOTH", "NEITHER"):
             if label in result:
@@ -185,13 +185,10 @@ def main() -> None:
              last_seen_id, first_run, DRY_RUN)
 
     try:
-        account_id = get_trump_account_id()
-        statuses = fetch_statuses(account_id, last_seen_id)
+        statuses = fetch_statuses(last_seen_id)
     except Exception as exc:
         log.error("Failed to fetch Truth Social data: %s", exc)
         sys.exit(0)  # Don't fail the workflow — retry next cycle
-
-    log.info("Fetched %d new statuses", len(statuses))
 
     if not statuses:
         log.info("No new posts since last run.")
